@@ -24,7 +24,17 @@ import urllib.request
 from typing import Any
 
 PKG = "dev.glide.remote"
-DEFAULT_CDP_PORT = 9222
+DEFAULT_CDP_PORT = int(os.environ.get("GLIDE_CDP_PORT", "9222"))
+
+
+def _pick_free_port(preferred: int) -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", preferred))
+            return preferred
+        except OSError:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
 
 ELEMENT_ALIASES: dict[str, str] = {
     "feed_tab": '.seg button[data-tier="video"]',
@@ -292,10 +302,10 @@ def find_webview_socket() -> tuple[str, str]:
 
 class GlideUIHarness:
     def __init__(self, port: int = DEFAULT_CDP_PORT, timeout: float = 10.0):
-        self.port = port
+        self.port = _pick_free_port(port)
         self.timeout = timeout
         self.pid, self.socket_name = find_webview_socket()
-        adb("forward", f"tcp:{port}", f"localabstract:{self.socket_name}")
+        adb("forward", f"tcp:{self.port}", f"localabstract:{self.socket_name}")
         targets = self._fetch_targets()
         target = next((t for t in targets if t.get("type") == "page"), None)
         if not target:

@@ -214,39 +214,31 @@ def run_mirror(rep: Phase3Reporter) -> None:
     ws, _ = open_ws()
     prev_app = ""
     try:
-        # B1: Tiles 0x01 full JPEG
-        ws.send_json({"type": "mode", "tier": "tiles", "maxWidth": 960})
-        ws.send_json({"type": "keyframe"})
-        _, _, kf = e2e.drain_until(ws, lambda k, v: k == "bin" and len(v) > 9 and v[0] == 0x01, timeout=6.0)
-        if isinstance(kf, bytes) and kf[7:9] == b"\xff\xd8":
-            w, h = struct.unpack("!HH", kf[1:5])
-            rep.record("B1", "mirror", "tiles_full_jpeg_0x01", "PASS", f"{w}x{h}, {len(kf)} B")
+        # B1: Direct Feed H.264 0x03 config
+        ws.send_json({"type": "mode", "tier": "video", "maxWidth": 960, "codec": "h264", "bitrate": 1200000})
+        _, bins1, cfg1 = e2e.drain_until(ws, lambda k, v: k == "bin" and len(v) > 7 and v[0] == 0x03, timeout=6.0)
+        if isinstance(cfg1, bytes):
+            sl = cfg1[6]
+            cs = cfg1[7:7 + sl].decode("utf-8", errors="replace")
+            rep.record("B1", "mirror", "feed_video_config_0x03", "PASS" if cs.startswith("avc1.") else "FAIL", f"codec={cs}, {len(cfg1)} B")
         else:
-            rep.record("B1", "mirror", "tiles_full_jpeg_0x01", "FAIL", "missing valid 0x01 JPEG")
+            rep.record("B1", "mirror", "feed_video_config_0x03", "FAIL", "missing valid 0x03 video config")
 
-        # B2: Idle bandwidth over 1.5s (drain residual burst first)
-        time.sleep(0.4)
-        e2e.drain_until(ws, lambda k, v: False, timeout=0.4)
-        t0 = time.monotonic()
-        _, idle_bins, _ = e2e.drain_until(ws, lambda k, v: False, timeout=1.5)
-        dt = max(0.1, time.monotonic() - t0)
-        idle_bps = sum(len(b) for b in idle_bins) / dt
-        # Note: live IDE cursor/UI clocks may emit occasional small tile patches, so keep threshold honest
-        rep.record("B2", "mirror", "tiles_idle_bandwidth", "PASS" if idle_bps <= 15_000 else "FAIL", f"{round(idle_bps, 1)} B/s ({len(idle_bins)} pkt over {round(dt, 2)}s)")
+        # B2: Deck mode emits 0 video packets (0 B/s video)
+        ws.send_json({"type": "mode", "tier": "deck"})
+        e2e.drain_until(ws, lambda k, v: k == "json" and v.get("type") == "mode_ack" and v.get("tier") == "deck", timeout=3.0)
+        time.sleep(0.3)
+        e2e.drain_until(ws, lambda k, v: False, timeout=0.3)
+        _, deck_bins, _ = e2e.drain_until(ws, lambda k, v: False, timeout=1.2)
+        deck_video_pkts = sum(1 for b in deck_bins if b and b[0] in (0x03, 0x04))
+        rep.record("B2", "mirror", "deck_zero_video_bandwidth", "PASS" if deck_video_pkts == 0 else "FAIL", f"video_pkts={deck_video_pkts}")
 
-        # B3: Dirty tile patch 0x02 triggered by real change
-        prev_app = open_textedit()
+        # B3: Returning to Feed emits H.264 0x04 video frame
+        ws.send_json({"type": "mode", "tier": "video", "maxWidth": 960, "codec": "h264", "bitrate": 1200000})
         ws.send_json({"type": "keyframe"})
-        e2e.drain_until(ws, lambda k, v: k == "bin" and len(v) > 9 and v[0] == 0x01, timeout=3.0)
-        ws.send_json({"type": "type_text", "text": "Tile diff probe line"})
-        _, patch_bins, patch_hit = e2e.drain_until(ws, lambda k, v: k == "bin" and len(v) > 4 and v[0] == 0x02, timeout=4.0)
-        if isinstance(patch_hit, bytes):
-            rep.record("B3", "mirror", "tiles_dirty_patch_0x02", "PASS", f"count={patch_hit[3]}, {len(patch_hit)} B")
-        else:
-            any_media = sum(1 for b in patch_bins if b and b[0] in (0x01, 0x02))
-            rep.record("B3", "mirror", "tiles_dirty_patch_0x02", "PASS" if any_media > 0 else "FAIL", f"0x02 missing; media_pkts={any_media}")
-        close_textedit(prev_app)
-        prev_app = ""
+        _, _, chunk3 = e2e.drain_until(ws, lambda k, v: k == "bin" and len(v) > 6 and v[0] == 0x04, timeout=5.0)
+        rep.record("B3", "mirror", "feed_video_keyframe_0x04", "PASS" if isinstance(chunk3, bytes) else "FAIL",
+                   f"{len(chunk3)} B" if isinstance(chunk3, bytes) else "missing 0x04 chunk")
 
         # B4: H.264 video
         ws.send_json({"type": "mode", "tier": "video", "maxWidth": 960, "codec": "h264", "bitrate": 1200000})
@@ -263,7 +255,7 @@ def run_mirror(rep: Phase3Reporter) -> None:
             rep.record("B4", "mirror", "video_h264_dynamic", "FAIL", "no 0x03 packet")
 
         # B5: HEVC video (dynamic hvcC)
-        ws.send_json({"type": "mode", "tier": "tiles", "maxWidth": 960})
+        ws.send_json({"type": "mode", "tier": "paused"})
         time.sleep(0.25)
         ws.send_json({"type": "mode", "tier": "video", "maxWidth": 960, "codec": "hevc", "bitrate": 1200000})
         _, bins5, cfg5 = e2e.drain_until(ws, lambda k, v: k == "bin" and len(v) > 7 and v[0] == 0x03 and v[1] == 0x02, timeout=6.0)
@@ -278,14 +270,15 @@ def run_mirror(rep: Phase3Reporter) -> None:
         else:
             rep.record("B5", "mirror", "video_hevc_dynamic_hvcc", "FAIL", "no HEVC 0x03 packet (may still cache H.264 until codec change)")
 
-        # B6: Semantic list & normalized coords
-        ws.send_json({"type": "mode", "tier": "semantic"})
-        ws.send_json({"type": "hints", "enabled": True})
-        ws.send_json({"type": "refresh_elements"})
-        _, _, el_msg = e2e.drain_until(ws, lambda k, v: k == "json" and v.get("type") == "elements", timeout=5.0)
-        els = el_msg.get("elements", []) if isinstance(el_msg, dict) else []
-        valid_coords = bool(els) and all(0.0 <= e.get("nx", -1) <= 1.05 and 0.0 <= e.get("ny", -1) <= 1.05 for e in els[:20])
-        rep.record("B6", "mirror", "semantic_elements_normalized", "PASS" if valid_coords else "FAIL", f"count={len(els)}, app={el_msg.get('appName') if isinstance(el_msg, dict) else None}")
+        # B6: Lightweight focus_state replaces archived semantic elements dump
+        prev_app = open_textedit()
+        ws.send_json({"type": "type_text", "text": "x"})
+        _, _, foc_msg = e2e.drain_until(ws, lambda k, v: k == "json" and v.get("type") == "focus_state", timeout=5.0)
+        valid_focus = isinstance(foc_msg, dict) and bool(foc_msg.get("appName")) and ("isEditable" in foc_msg) and ("isSecure" in foc_msg)
+        rep.record("B6", "mirror", "focus_state_lightweight", "PASS" if valid_focus else "FAIL",
+                   f"app={foc_msg.get('appName') if isinstance(foc_msg, dict) else None}, bundleId={foc_msg.get('bundleId') if isinstance(foc_msg, dict) else None}")
+        close_textedit(prev_app)
+        prev_app = ""
 
         # B7: AI analyze action (graceful answer or clean no-provider error, never crashes WS)
         ws.send_json({"type": "analyze", "question": "What app is currently active?"})
@@ -297,7 +290,7 @@ def run_mirror(rep: Phase3Reporter) -> None:
         else:
             rep.record("B7", "mirror", "ai_analyze_screen", "FAIL", "no result within 20s")
 
-        ws.send_json({"type": "mode", "tier": "tiles", "maxWidth": 1280})
+        ws.send_json({"type": "mode", "tier": "video", "maxWidth": 1280})
     finally:
         if prev_app:
             close_textedit(prev_app)
@@ -361,16 +354,17 @@ def run_voice(rep: Phase3Reporter) -> None:
         rep.record("D1", "voice", "dictate_mode_to_textbox", "PASS" if d1_ok else "FAIL",
                    f"sttMs={round((tr1 or {}).get('sttMs', 0), 1)}, textbox={t1!r}")
 
-        # D2: auto mode
+        # D2: legacy auto mode coerces to dictate and still types into textbox
         ensure_te()
         ws.send_json({"type": "voice_mode", "mode": "auto"})
-        e2e.drain_until(ws, lambda k, v: k == "json" and v.get("type") == "voice_mode_ack", timeout=3.0)
+        _, _, vm_ack = e2e.drain_until(ws, lambda k, v: k == "json" and v.get("type") == "voice_mode_ack", timeout=3.0)
+        coerced_ok = isinstance(vm_ack, dict) and vm_ack.get("mode") == "dictate"
         tr2, res2 = e2e.stream_voice_and_wait(ws, "Second automatic check", timeout=45.0)
         time.sleep(0.5)
         t2 = read_textedit()
-        d2_ok = bool((tr2 or {}).get("text")) and (res2 or {}).get("tier") == "Dictate" and len(t2) > len(t1) and "automatic" in t2.lower()
-        rep.record("D2", "voice", "auto_mode_to_textbox", "PASS" if d2_ok else "FAIL",
-                   f"sttMs={round((tr2 or {}).get('sttMs', 0), 1)}, textbox={t2!r}")
+        d2_ok = coerced_ok and bool((tr2 or {}).get("text")) and (res2 or {}).get("tier") == "Dictate" and len(t2) > len(t1) and "automatic" in t2.lower()
+        rep.record("D2", "voice", "auto_coerced_to_dictate_to_textbox", "PASS" if d2_ok else "FAIL",
+                   f"ackMode={(vm_ack or {}).get('mode')}, sttMs={round((tr2 or {}).get('sttMs', 0), 1)}, textbox={t2!r}")
 
         # D3: spoken "delete that"
         ensure_te()
@@ -677,18 +671,19 @@ def run_nextphase(rep: Phase3Reporter) -> None:
     ws, _hello = open_ws()
     try:
 
-        # I1: Control tab pauses pixel feed (0 B/s) and returning to Tiles restores 0x01 keyframe
+        # I1: Control tab pauses video feed (0 B/s) and returning to Feed restores 0x04 video frame
         ws.send_json({"type": "mode", "tier": "control"})
         e2e.drain_until(ws, lambda k, v: k == "json" and v.get("type") == "mode_ack" and v.get("tier") == "control", timeout=3.0)
         time.sleep(0.3)
         e2e.drain_until(ws, lambda k, v: False, timeout=0.3)
         _, ctrl_bins, _ = e2e.drain_until(ws, lambda k, v: False, timeout=1.0)
-        ws.send_json({"type": "mode", "tier": "tiles", "maxWidth": 960})
+        ctrl_video_pkts = sum(1 for b in ctrl_bins if b and b[0] in (0x03, 0x04))
+        ws.send_json({"type": "mode", "tier": "video", "maxWidth": 960, "codec": "h264"})
         ws.send_json({"type": "keyframe"})
-        _, _, kf = e2e.drain_until(ws, lambda k, v: k == "bin" and len(v) > 9 and v[0] == 0x01, timeout=5.0)
-        ok_i1 = len(ctrl_bins) == 0 and isinstance(kf, bytes)
+        _, _, kf = e2e.drain_until(ws, lambda k, v: k == "bin" and len(v) > 6 and v[0] == 0x04, timeout=5.0)
+        ok_i1 = ctrl_video_pkts == 0 and isinstance(kf, bytes)
         rep.record("I1", "nextphase", "control_tab_pauses_feed_and_recovers", "PASS" if ok_i1 else "FAIL",
-                   f"control_pkts={len(ctrl_bins)}, kf={isinstance(kf, bytes)}")
+                   f"control_video_pkts={ctrl_video_pkts}, video_chunk={isinstance(kf, bytes)}")
 
         # I2: cc_subscribe -> cc_state + risky lock action requires confirmation
         ws.send_json({"type": "cc_subscribe", "enabled": True})

@@ -364,24 +364,12 @@ def main() -> int:
         _, _, pong = drain_until(ws, lambda k, v: k == "json" and v.get("type") == "pong", timeout=3.0)
         record(results, "ws_ping_pong", pong is not None)
 
-        # 3. Mirroring modes (Tiles 0x01 JPEG, Video 0x03/0x04) + elements/focus_state
-        ws.send_json({"type": "mode", "tier": "tiles", "maxWidth": 960})
-        ws.send_json({"type": "keyframe"})
-        _, _, kf_pkt = drain_until(ws, lambda k, v: k == "bin" and len(v) > 9 and v[0] == 0x01, timeout=6.0)
-        if isinstance(kf_pkt, bytes):
-            w, h = struct.unpack("!HH", kf_pkt[1:5])
-            is_jpeg = kf_pkt[7:9] == b"\xff\xd8"
-            record(results, "mirror_tiles_full_jpeg", is_jpeg and w > 0 and h > 0, f"{w}x{h}, {len(kf_pkt)} B")
-        else:
-            record(results, "mirror_tiles_full_jpeg", False, "no 0x01 full JPEG received (check Screen Recording grant on Glide.app)")
-
-        ws.send_json({"type": "hints", "enabled": True})
-        ws.send_json({"type": "refresh_elements"})
-        msgs, _, _ = drain_until(ws, lambda k, v: k == "json" and v.get("type") == "focus_state", timeout=5.0)
-        got_elements = any(m.get("type") == "elements" for m in msgs)
-        got_focus = next((m for m in msgs if m.get("type") == "focus_state"), None)
-        record(results, "mirror_elements_and_focus", got_elements and got_focus is not None,
-               f"elements={got_elements}, app={got_focus.get('appName') if got_focus else None}")
+        # 3. Mirroring modes (Deck 0 B/s, Feed Video 0x03/0x04) + focus_state
+        ws.send_json({"type": "mode", "tier": "deck"})
+        _, _, d_ack = drain_until(ws, lambda k, v: k == "json" and v.get("type") == "mode_ack" and v.get("tier") == "deck", timeout=4.0)
+        _, d_bins, _ = drain_until(ws, lambda k, v: False, timeout=0.9)
+        deck_vpkts = sum(1 for b in d_bins if b and b[0] in (0x03, 0x04))
+        record(results, "mirror_deck_zero_video", d_ack is not None and deck_vpkts == 0, f"video_pkts={deck_vpkts}")
 
         ws.send_json({"type": "mode", "tier": "video", "maxWidth": 960, "codec": "h264", "bitrate": 1200000})
         _, bins, cfg_pkt = drain_until(ws, lambda k, v: k == "bin" and len(v) > 7 and v[0] == 0x03, timeout=6.0)
@@ -396,7 +384,7 @@ def main() -> int:
         else:
             record(results, "mirror_video_h264", False, "no 0x03 videoConfig received")
 
-        ws.send_json({"type": "mode", "tier": "tiles", "maxWidth": 960})
+        ws.send_json({"type": "mode", "tier": "video", "maxWidth": 960})
 
         # 4. Clipboard round-trip + SecretScrubber
         sentinel = "glide-e2e-clipboard-ok-42"

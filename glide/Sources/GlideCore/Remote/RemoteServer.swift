@@ -858,6 +858,7 @@ public final class RemoteServer: @unchecked Sendable {
         }
 
         powerMonitor.startObserving()
+        _ = TailscaleHelper.statusCached()
         let pID = powerMonitor.addListener { [weak self] snap in
             self?.handlePowerChange(snap)
         }
@@ -1733,7 +1734,6 @@ public final class RemoteServer: @unchecked Sendable {
                 await ParakeetUnifiedSTT.shared.cancelSession(sessionID: prevNumID)
             }
             guard client.isDictationGenerationCurrent(gen) else { return }
-            await client.resetDictationHistory()
             await ParakeetUnifiedSTT.shared.beginSession(id: newNumID)
             _ = self
             _ = extID

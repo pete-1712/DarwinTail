@@ -150,9 +150,12 @@ def main() -> int:
                 rtts.append((time.monotonic() - t0) * 1000.0)
         rec("wss_ping_pong_rtt", len(rtts) == 5, f"{len(rtts)}/5 pongs, avg={round(sum(rtts)/max(1,len(rtts)), 2)} ms")
 
-        ws.send_json({"type": "mode", "tier": "tiles", "maxWidth": 960})
-        _, _, kf = e2e.drain_until(ws, lambda k, v: k == "bin" and len(v) > 9 and v[0] == 0x01, timeout=6.0)
-        rec("wss_tiles_0x01", isinstance(kf, bytes) and kf[7:9] == b"\xff\xd8", f"{len(kf) if isinstance(kf, bytes) else 0} B")
+        ws.send_json({"type": "mode", "tier": "deck"})
+        e2e.drain_until(ws, lambda k, v: k == "json" and v.get("type") == "mode_ack" and v.get("tier") == "deck", timeout=3.0)
+        time.sleep(0.3)
+        _, dbins, _ = e2e.drain_until(ws, lambda k, v: False, timeout=1.0)
+        deck_vpkts = sum(1 for b in dbins if b and b[0] in (0x03, 0x04))
+        rec("wss_deck_zero_video", deck_vpkts == 0, f"video_pkts={deck_vpkts}")
 
         ws.send_json({"type": "mode", "tier": "video", "maxWidth": 960, "codec": "h264"})
         _, vbins, cfg = e2e.drain_until(ws, lambda k, v: k == "bin" and len(v) > 7 and v[0] == 0x03, timeout=6.0)
@@ -173,8 +176,8 @@ def main() -> int:
         ) and "verified" in txt.lower()
         rec("wss_voice_dictation", ok_v, f"sttMs={round((tr or {}).get('sttMs', 0), 1)}, textbox={txt!r}")
 
-        ws.send_json({"type": "voice_mode", "mode": "auto"})
-        ws.send_json({"type": "mode", "tier": "tiles", "maxWidth": 1280})
+        ws.send_json({"type": "voice_mode", "mode": "dictate"})
+        ws.send_json({"type": "mode", "tier": "video", "maxWidth": 1280})
     finally:
         ws.close()
         try:
