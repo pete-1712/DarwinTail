@@ -1,0 +1,44 @@
+# Nested upstream repository (tracked independently; checkpoint SHA pinned in LOOP_STATE.md)
+# Note: /glide/ stays ignored until its history is folded into the outer repository.
+# glide/ is folded directly into this monorepo
+
+# Android build artifacts, signing keys & machine-local SDK path
+android-shell/.gradle/
+android-shell/.kotlin/
+android-shell/build/
+android-shell/app/build/
+android-shell/app/release/
+android-shell/local.properties
+*.apk
+*.aab
+
+# Swift / Node build artifacts & outputs
+.build/
+.swiftpm/
+dist/
+node_modules/
+
+# Secrets, keys & runtime configuration
+*.key
+*.pem
+*.p12
+*.jks
+*.keystore
+.env
+.env.*
+ui.key
+config.json
+deck.json
+sessions.json
+
+# Ephemeral scratch, samples & voice corpora
+.loop/
+.tmp
+LOGO-SAMPLES/
+Bench/voice_corpus/
+*.wav
+
+# Misc / OS / Python caches
+.DS_Store
+__pycache__/
+*.pyc

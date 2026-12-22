@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DIST_DIR="$ROOT_DIR/dist"
+APP_DIR="$DIST_DIR/Glide.app"
+CONTENTS="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS/MacOS"
+RESOURCES="$CONTENTS/Resources"
+ENTITLEMENTS="$ROOT_DIR/scripts/Glide.entitlements"
+
+PACKAGE="${GLIDE_PACKAGE:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --package) PACKAGE=1 ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+# Respect DEVELOPER_DIR first, then active xcode-select toolchain, before falling back to CLT or PATH.
+ACTIVE_DEV_DIR="${DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || true)}"
+if [[ -n "$ACTIVE_DEV_DIR" && -x "$ACTIVE_DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift" ]]; then
+  SWIFT="$ACTIVE_DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift"
+elif [[ -n "$ACTIVE_DEV_DIR" && -x "$ACTIVE_DEV_DIR/usr/bin/swift" ]]; then
+  SWIFT="$ACTIVE_DEV_DIR/usr/bin/swift"
+elif command -v swift >/dev/null 2>&1; then
+  SWIFT="$(command -v swift)"
+else
+  SWIFT="/Library/Developer/CommandLineTools/usr/bin/swift"
+fi
+
+cd "$ROOT_DIR"
+
+VERSION="${GLIDE_VERSION:-}"
+if [[ -z "$VERSION" ]]; then
+  TAG="$(git describe --tags --exact-match 2>/dev/null || true)"
+  if [[ -n "$TAG" ]]; then
+    VERSION="${TAG#v}"
+  else
+    VERSION="0.1.0"
+  fi
+fi
+VERSION="${VERSION#v}"
+BUILD_NUMBER="${GLIDE_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
+BUNDLE_ID="${GLIDE_BUNDLE_ID:-dev.glide.Glide}"
+ARCH="$(uname -m)"
+
+CXX_FLAGS=()
+if [[ "$ACTIVE_DEV_DIR" == "/Library/Developer/CommandLineTools" ]]; then
+  if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1" ]]; then
+    CXX_FLAGS=(-Xcxx -isystem -Xcxx /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1)
+  fi
+fi
+
+# Portable Apple Silicon baseline (apple-m1) for distributed builds so newer build hosts
+# do not emit instructions that SIGILL on M1. Opt in locally with GLIDE_NATIVE_CPU=1.
+CC_FLAGS=(-Xcc -O3)
+if [[ "$ARCH" == "arm64" ]]; then
+  if [[ "${GLIDE_NATIVE_CPU:-0}" == "1" ]]; then
+    CC_FLAGS+=(-Xcc -mcpu=native)
+  else
+    CC_FLAGS+=(-Xcc -mcpu=apple-m1)
+  fi
+fi
+
+echo "Building Glide $VERSION ($BUILD_NUMBER) for $ARCH using $SWIFT..."
+"$SWIFT" build -c release "${CC_FLAGS[@]}" ${CXX_FLAGS[@]+"${CXX_FLAGS[@]}"}
+
+BIN_DIR="$("$SWIFT" build -c release --show-bin-path)"
+
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES/bin"
+
+cp "$BIN_DIR/GlideApp" "$MACOS_DIR/GlideApp"
+cp "$BIN_DIR/glide" "$RESOURCES/bin/glide"
+for bundle in "$BIN_DIR"/*.bundle; do
+  [[ -e "$bundle" ]] && cp -R "$bundle" "$RESOURCES/"
+done
+chmod +x "$MACOS_DIR/GlideApp" "$RESOURCES/bin/glide"
+
+cat > "$CONTENTS/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>GlideApp</string>
+  <key>CFBundleIdentifier</key>
+  <string>${BUNDLE_ID}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Glide</string>
+  <key>CFBundleDisplayName</key>
+  <string>Glide</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${BUILD_NUMBER}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Glide uses the microphone for local voice commands and live voice sessions.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Glide uses on-device speech recognition to turn your voice commands into text locally.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Glide uses Apple Events to automate apps and trigger Shortcuts and Raycast commands cleanly.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Glide captures the active display or window only when needed to read unlabeled text or locate visual controls.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Glide reads and connects paired Bluetooth peripherals from the remote Control Center.</string>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>Glide reads the current Wi-Fi network name (SSID) for the remote Control Center.</string>
+</dict>
+</plist>
+PLIST
+
+if command -v codesign >/dev/null 2>&1; then
+  SIGN_ID="${GLIDE_SIGN_IDENTITY:--}"
+  SIGN_OPTS=(--force --sign "$SIGN_ID")
+  APP_SIGN_OPTS=()
+  if [[ "$SIGN_ID" == "-" ]]; then
+    echo "Ad-hoc signing Glide.app (set GLIDE_SIGN_IDENTITY to keep TCC permissions across upgrades)..."
+  else
+    echo "Signing Glide.app inside-out with hardened runtime using '$SIGN_ID'..."
+    if [[ "${GLIDE_SIGN_TIMESTAMP:-}" == "1" || ( -z "${GLIDE_SIGN_TIMESTAMP:-}" && "$SIGN_ID" == Developer\ ID* ) ]]; then
+      SIGN_OPTS+=(--options runtime --timestamp)
+    else
+      SIGN_OPTS+=(--options runtime --timestamp=none)
+    fi
+    if [[ -f "$ENTITLEMENTS" ]]; then
+      APP_SIGN_OPTS+=(--entitlements "$ENTITLEMENTS")
+    fi
+  fi
+
+  # Sign nested code inside-out (avoid deprecated --deep, which breaks notarization).
+  while IFS= read -r -d '' item; do
+    codesign "${SIGN_OPTS[@]}" "$item"
+  done < <(find "$CONTENTS" \( -name "*.dylib" -o -name "*.framework" -o -name "*.bundle" \) -print0 2>/dev/null)
+
+  codesign "${SIGN_OPTS[@]}" --identifier "${BUNDLE_ID}.cli" "$RESOURCES/bin/glide"
+  codesign "${SIGN_OPTS[@]}" ${APP_SIGN_OPTS[@]+"${APP_SIGN_OPTS[@]}"} --identifier "$BUNDLE_ID" "$MACOS_DIR/GlideApp"
+  codesign "${SIGN_OPTS[@]}" ${APP_SIGN_OPTS[@]+"${APP_SIGN_OPTS[@]}"} --identifier "$BUNDLE_ID" "$APP_DIR"
+  codesign --verify --deep --strict "$APP_DIR"
+fi
+
+echo "Built $APP_DIR"
+
+if [[ "$PACKAGE" == "1" ]]; then
+  ZIP_NAME="Glide-${VERSION}-macos-${ARCH}.zip"
+  ZIP_PATH="$DIST_DIR/$ZIP_NAME"
+  rm -f "$ZIP_PATH" "$DIST_DIR/SHA256SUMS"
+  ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
+  (cd "$DIST_DIR" && shasum -a 256 "$ZIP_NAME" > SHA256SUMS)
+  echo "Packaged $ZIP_PATH"
+  cat "$DIST_DIR/SHA256SUMS"
+fi

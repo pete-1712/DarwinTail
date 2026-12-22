@@ -1,0 +1,26 @@
+.build/
+.swiftpm/
+dist/
+*.xcodeproj
+*.xcworkspace
+*.xcuserstate
+xcuserdata/
+node_modules/
+.DS_Store
+.env
+.env.*
+.dev.vars
+
+# Secrets, keys & runtime configuration
+*.key
+*.pem
+*.p12
+*.jks
+*.keystore
+ui.key
+config.json
+deck.json
+sessions.json
+
+Bench/voice_corpus/
+*.wav
