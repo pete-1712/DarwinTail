@@ -2,10 +2,10 @@
 
 Control a Mac from an Android phone over Tailscale.
 
+<p align="center">
 <img width="1080" height="2340" alt="U15_dock_expanded" src="https://github.com/user-attachments/assets/bdaf23e6-6b4b-4df1-855d-270c693c2470" />
 <img width="1080" height="2340" alt="U06a_control_top" src="https://github.com/user-attachments/assets/04a78d6f-957e-4368-aa4e-dd0bb436cb61" />
-
-
+</p>
 
 This monorepo contains both the macOS host app (`glide/`, based on [wrong-nebula/glide](https://github.com/wrong-nebula/glide)) and the Android client shell (`android-shell/`).
 
